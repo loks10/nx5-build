@@ -1,0 +1,135 @@
+name: Build NX5 Ubuntu Image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:  # allows manual trigger from GitHub UI
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc-aarch64-linux-gnu make bison flex \
+            libssl-dev libgmp-dev libmpc-dev \
+            python3 swig device-tree-compiler \
+            bc rsync xz-utils zstd debootstrap \
+            qemu-user-static binfmt-support \
+            parted dosfstools e2fsprogs
+
+      - name: Build U-Boot
+        run: |
+          git clone https://github.com/radxa/u-boot.git \
+            -b next-dev --depth=1 bootloader/u-boot
+          cd bootloader/u-boot
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export ARCH=arm64
+          sed -i 's/u8 dbl, hdmi_len, video_len = 0;/u8 dbl, hdmi_len = 0, video_len = 0;/' common/edid.c
+          sed -i 's/^int cmd_process(int flag/enum command_ret_t cmd_process(int flag/' include/command.h
+          sed -i 's/-Werror//g' scripts/Makefile.extrawarn
+          make radxa-nx5-io-rk3588s_defconfig
+          make -j$(nproc) KCFLAGS="-Wno-maybe-uninitialized -Wno-enum-int-mismatch"
+          ./tools/mkimage -n rk3588s -T rksd \
+            -d tpl/u-boot-tpl.bin:spl/u-boot-spl.bin \
+            idbloader.img
+          cp idbloader.img ../../
+          cp u-boot.img ../../
+
+      - name: Build Kernel
+        run: |
+          git clone https://github.com/radxa/kernel.git \
+            -b linux-6.1-stan-rkr5.1 --depth=1 kernel/kernel
+          cd kernel/kernel
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export ARCH=arm64
+          make rockchip_linux_defconfig
+          make -j$(nproc) Image dtbs modules
+          mkdir -p ../../kernel-out
+          cp arch/arm64/boot/Image ../../kernel-out/
+          cp arch/arm64/boot/dts/rockchip/rk3588s-radxa-nx5-io.dtb ../../kernel-out/
+          make INSTALL_MOD_PATH=../../kernel-out modules_install
+
+      - name: Build Ubuntu Rootfs
+        run: |
+          sudo debootstrap \
+            --arch=arm64 --foreign \
+            --include=ca-certificates,locales \
+            jammy rootfs/ubuntu-rootfs \
+            http://ports.ubuntu.com/ubuntu-ports
+          sudo cp /usr/bin/qemu-aarch64-static rootfs/ubuntu-rootfs/usr/bin/
+          sudo chroot rootfs/ubuntu-rootfs /debootstrap/debootstrap --second-stage
+          # Minimal tablet package install
+          sudo chroot rootfs/ubuntu-rootfs /bin/bash -c "
+            echo 'nx5-tablet' > /etc/hostname
+            echo 'deb http://ports.ubuntu.com/ubuntu-ports jammy main restricted universe multiverse' > /etc/apt/sources.list
+            echo 'deb http://ports.ubuntu.com/ubuntu-ports jammy-updates main restricted universe multiverse' >> /etc/apt/sources.list
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              network-manager bluez pulseaudio \
+              gnome-shell gnome-session gdm3 \
+              onboard iio-sensor-proxy \
+              sudo openssh-server vim \
+              systemd udev linux-firmware
+            useradd -m -s /bin/bash -G sudo,audio,video tablet
+            echo 'tablet:tablet' | chpasswd
+            systemctl enable NetworkManager gdm3
+          "
+
+      - name: Install kernel into rootfs
+        run: |
+          sudo cp kernel-out/Image rootfs/ubuntu-rootfs/boot/
+          sudo cp kernel-out/rk3588s-radxa-nx5-io.dtb rootfs/ubuntu-rootfs/boot/
+          sudo mkdir -p rootfs/ubuntu-rootfs/boot/extlinux
+          sudo tee rootfs/ubuntu-rootfs/boot/extlinux/extlinux.conf << EOF
+          label Ubuntu
+            kernel /boot/Image
+            fdt /boot/rk3588s-radxa-nx5-io.dtb
+            append root=/dev/mmcblk0p2 rw rootwait console=ttyS2,1500000 console=tty1
+          EOF
+          sudo rsync -aHAXx kernel-out/lib/ rootfs/ubuntu-rootfs/lib/
+
+      - name: Assemble image
+        run: |
+          dd if=/dev/zero of=output/nx5-ubuntu.img bs=1M count=6144 status=progress
+          sudo parted -s output/nx5-ubuntu.img \
+            mklabel gpt \
+            mkpart primary fat32 16MiB 528MiB \
+            mkpart primary ext4 528MiB 100%
+          LOOP=$(sudo losetup -fP --show output/nx5-ubuntu.img)
+          sudo mkfs.vfat -F32 -n BOOT ${LOOP}p1
+          sudo mkfs.ext4 -L rootfs ${LOOP}p2
+          mkdir -p /tmp/nx5-boot /tmp/nx5-root
+          sudo mount ${LOOP}p1 /tmp/nx5-boot
+          sudo mount ${LOOP}p2 /tmp/nx5-root
+          sudo cp rootfs/ubuntu-rootfs/boot/Image /tmp/nx5-boot/
+          sudo cp rootfs/ubuntu-rootfs/boot/rk3588s-radxa-nx5-io.dtb /tmp/nx5-boot/
+          sudo mkdir -p /tmp/nx5-boot/extlinux
+          sudo cp rootfs/ubuntu-rootfs/boot/extlinux/extlinux.conf /tmp/nx5-boot/extlinux/
+          sudo rsync -aHAXx --exclude=/boot rootfs/ubuntu-rootfs/ /tmp/nx5-root/
+          sudo tee /tmp/nx5-root/etc/fstab << EOF
+          LABEL=BOOT   /boot  vfat  defaults  0 2
+          LABEL=rootfs /      ext4  defaults  0 1
+          EOF
+          sudo umount /tmp/nx5-boot /tmp/nx5-root
+          sudo losetup -d $LOOP
+          sudo dd if=idbloader.img of=output/nx5-ubuntu.img seek=64 conv=notrunc
+          sudo dd if=u-boot.img of=output/nx5-ubuntu.img seek=16384 conv=notrunc
+
+      - name: Compress image
+        run: |
+          cd output
+          xz -T0 -v nx5-ubuntu.img
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nx5-ubuntu-image
+          path: output/nx5-ubuntu.img.xz
+          retention-days: 7
